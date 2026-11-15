@@ -247,38 +247,225 @@ Individual scenes may provide additional mouse interactions.
 git clone https://github.com/Furious125X/Physics-Simulation-Lab.git
 cd Physics-Simulation-Lab
 
-
 ## Project Structure
 
-Physics-Simulation-Lab/
-│
-├── physics/
-│   ├── aabb_tree.py
-│   ├── body.py
-│   ├── body_pool.py
-│   ├── constraints.py
-│   ├── grid.py
-│   ├── profiler.py
-│   ├── spring.py
-│   ├── vector.py
-│   └── world.py
-│
-├── render/
-│   ├── camera.py
-│   └── renderer.py
-│
-├── scenes/
-│   ├── Individual simulation scenes
-│   ├── base_scene.py
-│   ├── scene_config.py
-│   └── scene_manager.py
-│
-├── recordings/
-├── screenshots/
-│
-├── main.py
-├── README.md
-└── requirements.txt
+### Architecture
+
+The project is split into three layers: the application layer (loop, rendering, camera), the scene framework (scene registry, creation and switching) and the physics engine (`World` and everything it manages).
+
+```mermaid
+flowchart TB
+
+    subgraph APPLICATION["APPLICATION LAYER"]
+        MAIN["main.py<br/>Main Application Loop"]
+        RENDERER["Renderer<br/>Visual Output"]
+        CAMERA["Camera<br/>Zoom, Pan and Coordinate Conversion"]
+        DISPLAY["Pygame Display Surface"]
+    end
+
+    subgraph SCENE["SCENE FRAMEWORK"]
+        CONFIG["scene_config.py<br/>Scene Registry Configuration"]
+        MANAGER["SceneManager<br/>Scene Creation and Switching"]
+        DEFINITION["SceneDefinition<br/>Scene Metadata"]
+        ACTIVE["Active Scene<br/>Individual Simulation"]
+    end
+
+    subgraph PHYSICS["PHYSICS ENGINE"]
+        WORLD["World<br/>Physics Simulation Coordinator"]
+
+        subgraph OBJECTS["PHYSICAL OBJECTS"]
+            BODY["Body<br/>Position, Velocity, Mass and Forces"]
+            SPRING["Spring<br/>Spring Forces"]
+            CONSTRAINT["Constraints<br/>Anchor, Distance and Atwood"]
+        end
+
+        subgraph COLLISION["COLLISION SYSTEMS"]
+            GRID["SpatialGrid<br/>Discrete Collision Broad Phase"]
+            AABB["AABBTree<br/>Continuous Collision Detection"]
+        end
+
+        PROFILER["Profiler<br/>Performance Measurements"]
+    end
+
+    MAIN -->|"Creates and controls"| RENDERER
+    MAIN -->|"Creates and updates"| MANAGER
+
+    RENDERER -->|"Owns"| CAMERA
+    RENDERER -->|"Draws onto"| DISPLAY
+
+    MAIN -->|"Passes shared camera"| MANAGER
+
+    CONFIG -->|"Provides scene definitions"| MANAGER
+    MANAGER --> DEFINITION
+    MANAGER -->|"Creates and switches"| ACTIVE
+
+    ACTIVE -->|"Owns and configures"| WORLD
+
+    WORLD --> BODY
+    WORLD --> SPRING
+    WORLD --> CONSTRAINT
+
+    WORLD --> GRID
+    WORLD --> AABB
+    WORLD --> PROFILER
+
+    ACTIVE -->|"Update and draw calls"| WORLD
+    WORLD -->|"Drawing requests"| RENDERER
+
+    CAMERA -.->|"Transforms world coordinates"| RENDERER
+```
+
+### Components
+
+| Component | Responsibility |
+|---|---|
+| `main.py` | Application loop, input handling, fixed timestep and display updates |
+| `Renderer` | Draws bodies, springs, constraints and debug visualizations |
+| `Camera` | Converts world coordinates into screen coordinates and handles zoom/pan |
+| `SceneManager` | Creates, switches and resets simulations |
+| `SceneDefinition` | Stores scene ID, name, description, shortcut and class |
+| `SCENE_CONFIG` | Registry of available simulation scenes |
+| `Scene` | Configures an individual simulation |
+| `World` | Coordinates the physics simulation |
+| `Body` | Represents a rigid body and its physical properties |
+| `Spring` | Calculates and applies spring forces |
+| `Constraints` | Enforces geometric relationships between bodies |
+| `SpatialGrid` | Accelerates discrete collision detection |
+| `AABBTree` | Accelerates continuous collision detection |
+| `Profiler` | Measures the execution time of physics operations |
+
+### Key relationships
+
+1. `main.py` creates both `Renderer` and `SceneManager`.
+2. `Renderer` creates and owns the `Camera`.
+3. The same `Camera` object is passed to `SceneManager` and assigned to the created scenes.
+4. `SceneManager` reads `SCENE_CONFIG` and creates the active scene.
+5. Each active scene creates and manages its own `World`.
+6. `World` manages bodies, springs, constraints and collision systems.
+7. `World` sends drawing requests to `Renderer`.
+8. `Renderer` uses `Camera` to transform positions before drawing onto the Pygame display.
+
+## Physics update pipeline
+
+Physics runs on a fixed timestep. Each frame, elapsed time is added to an accumulator and `World.update` is called once per `FIXED_DT` of accumulated time. Inside `World.update`, every step is split into substeps, and each substep runs the stages below in order.
+
+```mermaid
+flowchart TD
+
+    A["main.py<br/>Measure Frame Time"]
+    B["Add Frame Time to Accumulator"]
+    C{"Accumulator >= FIXED_DT?"}
+
+    A --> B
+    B --> C
+
+    C -->|"Yes"| D["SceneManager.update(FIXED_DT)"]
+    D --> E["Current Scene.update(dt)"]
+    E --> F["World.update(dt)"]
+
+    subgraph WORLD["WORLD UPDATE"]
+
+        G["Calculate Substep Duration<br/>sub_dt = dt / substeps"]
+
+        subgraph SUBSTEPS["REPEAT FOR EACH PHYSICS SUBSTEP"]
+
+            S1["1. Reset Substep State<br/>Reset hit_floor and impulse accumulators"]
+
+            S2["2. Spring Updates<br/>Calculate and apply spring forces"]
+
+            S3["3. Body Integration<br/>Integrate forces and velocity<br/>Skip sleeping and static bodies"]
+
+            S4["4. Floor Sweeping<br/>Check for swept floor contacts"]
+
+            S5["5. Constraint Setup<br/>Reset constraint multipliers"]
+
+            S6["6. Constraint Solving<br/>Repeat for constraint_iterations"]
+
+            S6A["Shuffle Constraints<br/>Build Independent Batches<br/>Solve Constraint Batches<br/>Resolve Floor Contacts"]
+
+            S7["7. Build Spatial Grid"]
+
+            S8["8. Discrete Collision Detection<br/>Find overlapping body pairs"]
+
+            S9["9. Build Swept AABBs"]
+
+            S10["10. Build CCD AABB Tree"]
+
+            S11["11. CCD Queries and Sweep Tests<br/>Find potential time-of-impact contacts"]
+
+            S12["12. Resolve CCD Contacts<br/>Process contacts in time-of-impact order"]
+
+            S13["13. Collision Resolution<br/>Repeat for collision_iterations<br/>Resolve body contacts and floor contacts"]
+
+            S14["14. Velocity Reconstruction<br/>Clear Forces<br/>Update Individual Body Sleep"]
+
+            S15["15. Island Sleeping<br/>Evaluate connected groups of bodies"]
+
+            S16["Alternate Solver Order"]
+
+            S1 --> S2
+            S2 --> S3
+            S3 --> S4
+            S4 --> S5
+            S5 --> S6
+            S6 --> S6A
+            S6A --> S7
+            S7 --> S8
+            S8 --> S9
+            S9 --> S10
+            S10 --> S11
+            S11 --> S12
+            S12 --> S13
+            S13 --> S14
+            S14 --> S15
+            S15 --> S16
+
+        end
+
+        G --> S1
+
+        S16 --> SUBEND{"More Substeps?"}
+        SUBEND -->|"Yes"| S1
+        SUBEND -->|"No"| H["Finish Physics Update<br/>Complete Profiler Sample"]
+
+    end
+
+    F --> G
+    H --> I["Subtract FIXED_DT from Accumulator"]
+
+    I --> C
+
+    C -->|"No"| J["Render Current Scene<br/>Bodies, Springs and Constraints"]
+
+    J --> K["Render Debug Visualizations"]
+    K --> L["Render UI and Camera Output"]
+    L --> M["pygame.display.flip()"]
+
+    M --> A
+```
+
+### Stage descriptions
+
+| Stage | What happens |
+|---|---|
+| Fixed timestep | Main loop accumulates elapsed time and updates physics using a fixed timestep |
+| Spring updates | Springs calculate forces and apply them to connected bodies |
+| Body integration | Gravity, forces and damping affect body motion |
+| Floor sweeping | Checks whether bodies have crossed the floor between positions |
+| Constraint setup | Resets accumulated constraint multipliers |
+| Constraint solving | Iteratively solves constraints using independent batches |
+| Spatial grid | Builds the broad-phase structure for discrete collisions |
+| Discrete collision detection | Identifies overlapping circle pairs |
+| Swept AABBs | Calculates bounding boxes covering each body's movement |
+| CCD tree | Builds the AABB tree for swept collision queries |
+| CCD queries | Finds potential collisions and calculates time of impact |
+| CCD resolution | Resolves continuous collision contacts |
+| Collision resolution | Iteratively resolves discrete body collisions and floor contacts |
+| Velocity reconstruction | Reconstructs velocity from corrected positions |
+| Force cleanup | Clears accumulated forces after integration |
+| Body sleeping | Updates individual body sleeping states |
+| Island sleeping | Identifies connected groups and puts entire stable groups to sleep |
+| Solver order | Alternates solver traversal order between substeps |
 
 
 ## Screenshots
