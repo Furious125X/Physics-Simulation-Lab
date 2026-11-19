@@ -481,3 +481,36 @@ flowchart TD
 ### Fire Simulation
 
 ![Fire Simulation](screenshots/screenshot_0002.png)
+
+
+## Visual Demonstrations
+
+### Classical Mechanics
+
+#### Newton's Cradle
+
+![Newton's Cradle](docs/assets/gifs/newtons_cradle.gif)
+
+### Engineering
+
+#### Bridge Simulation
+
+![Bridge Simulation](docs/assets/gifs/bridge.gif)
+
+### Soft Body Physics
+
+#### Jelly Ball
+
+![Jelly Ball](docs/assets/gifs/jelly_ball.gif)
+
+### Particles and Fluids
+
+#### Fire Simulation
+
+![Water Simulation](docs/assets/gifs/fire.gif)
+
+### Advanced Physics
+
+#### Dummy Scene
+
+![fire](docs/assets/gifs/dummy.gif)
