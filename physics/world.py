@@ -54,66 +54,72 @@ class World:
     def build_constraint_batches(self):
 
         batches = []
-        batch_bodies = []
+
+        # Track which batch indices already contain each body.
+        # This preserves the original first-fit batching strategy
+        # without scanning every batch's complete body set for each
+        # constraint.
+        body_batch_indices = {}
 
         for constraint in self.constraints:
 
-            # Identify which dynamic bodies this
-            # constraint can modify.
             affected_bodies = set(
                 constraint.get_dynamic_bodies()
             )
 
-            placed = False
+            unavailable_batches = set()
 
-            # Find the first batch without shared bodies.
-            for index, used_bodies in enumerate(batch_bodies):
-
-                if affected_bodies.isdisjoint(used_bodies):
-
-                    batches[index].append(constraint)
-
-                    used_bodies.update(
-                        affected_bodies
-                    )
-
-                    placed = True
-                    break
-
-            # No existing batch was suitable.
-            if not placed:
-
-                batches.append([constraint])
-
-                batch_bodies.append(
-                    set(affected_bodies)
+            for body in affected_bodies:
+                unavailable_batches.update(
+                    body_batch_indices.get(body, ())
                 )
+
+            # Find the earliest batch that shares no dynamic bodies
+            # with this constraint.
+            batch_index = 0
+
+            while batch_index in unavailable_batches:
+                batch_index += 1
+
+            if batch_index == len(batches):
+                batches.append([])
+
+            batches[batch_index].append(constraint)
+
+            for body in affected_bodies:
+                body_batch_indices.setdefault(
+                    body,
+                    set()
+                ).add(batch_index)
 
         return batches
 
-
     def update(self, dt):
+
+        if dt <= 0:
+            return
+
+        if self.substeps < 1:
+            raise ValueError("World.substeps must be at least 1.")
 
         self.profiler.begin_sample()
 
         update_start = self.profiler.start_timer()
 
-        # Divide each frame into smaller physics steps to improve
-        # numerical stability and reduce tunnelling.
+        # Divide each physics update into smaller substeps.
         sub_dt = dt / self.substeps
         self.debug_contacts = []
 
         for _ in range(self.substeps):
-            # Reset per-substep collision state before the solver
-            # accumulates new impulses and resolves floor contacts.
+
+            # Reset per-substep state before accumulating new impulses.
             for body in self.bodies:
                 body.hit_floor = False
                 body.impulse_velocity_delta = Vector2()
 
-            # Spring updates
+            # Spring forces must be applied before body force integration.
             stage_start = self.profiler.start_timer()
-            # Apply spring forces before force integration so they
-            # contribute to the current physics substep.
+
             for spring in self.springs:
                 spring.update()
 
@@ -122,7 +128,7 @@ class World:
                 stage_start
             )
 
-            # Body integration
+            # Integrate forces and motion for awake, dynamic bodies.
             stage_start = self.profiler.start_timer()
 
             for body in self.bodies:
@@ -140,24 +146,27 @@ class World:
                 stage_start
             )
 
-            # Constraint setup
-            stage_start = self.profiler.start_timer()
+            # Initialise constraint state once per substep.
+            if self.constraints:
 
-            for constraint in self.constraints:
-                constraint.begin_substep()
+                stage_start = self.profiler.start_timer()
 
-            self.profiler.end_timer(
-                "Constraint setup",
-                stage_start
-            )
+                for constraint in self.constraints:
+                    constraint.begin_substep()
 
-            # Constraint iterations
-            for _ in range(self.constraint_iterations):
+                self.profiler.end_timer(
+                    "Constraint setup",
+                    stage_start
+                )
 
+                # Build the independent batches once per substep rather
+                # than rebuilding them during every solver iteration.
+                # Shuffle the constraint order before batching, then
+                # shuffle batch order between iterations to retain some
+                # variation in solver traversal order.
                 if len(self.constraints) > 1:
                     random.shuffle(self.constraints)
 
-                # Build independent constraint batches
                 stage_start = self.profiler.start_timer()
 
                 self.constraint_batches = (
@@ -169,180 +178,198 @@ class World:
                     stage_start
                 )
 
-                # Solve constraints
+                for _ in range(self.constraint_iterations):
+
+                    if len(self.constraint_batches) > 1:
+                        random.shuffle(self.constraint_batches)
+
+                    stage_start = self.profiler.start_timer()
+
+                    for batch in self.constraint_batches:
+
+                        for constraint in batch:
+                            constraint.solve(sub_dt)
+
+                    self.profiler.end_timer(
+                        "Constraint solving",
+                        stage_start
+                    )
+
+                    # Constraints can push bodies into the floor, so
+                    # resolve floor contacts after each solver iteration.
+                    stage_start = self.profiler.start_timer()
+
+                    for body in self.bodies:
+
+                        if body.sleeping or body.is_static:
+                            continue
+
+                        self.resolve_floor_contact(body)
+
+                    self.profiler.end_timer(
+                        "Constraint floor resolution",
+                        stage_start
+                    )
+
+            else:
+                # Do not retain batches from an earlier non-empty scene
+                # or perform empty constraint iterations.
+                self.constraint_batches = []
+
+            contacts = []
+
+            # Body-to-body collision processing is optional. Floor
+            # contacts remain active even when this flag is disabled.
+            if self.enable_collisions:
+
+                # Build the spatial grid for discrete broad-phase queries.
                 stage_start = self.profiler.start_timer()
 
-                for batch in self.constraint_batches:
-
-                    for constraint in batch:
-                        constraint.solve(sub_dt)
+                self.grid.build(self.bodies)
 
                 self.profiler.end_timer(
-                    "Constraint solving",
+                    "Spatial grid build",
                     stage_start
                 )
 
-                # Floor resolution after constraint solving
+                # Find current overlaps using the spatial grid.
                 stage_start = self.profiler.start_timer()
 
-                for body in self.bodies:
+                contacts = self.check_collisions()
 
-                    if body.sleeping or body.is_static:
-                        continue
-
-                    self.resolve_floor_contact(body)
-
-                self.profiler.end_timer(
-                    "Constraint floor resolution",
-                    stage_start
-                )
-
-            # Spatial grid
-            stage_start = self.profiler.start_timer()
-
-            self.grid.build(self.bodies)
-
-            self.profiler.end_timer(
-                "Spatial grid build",
-                stage_start
-            )
-
-            # Discrete collision detection
-            stage_start = self.profiler.start_timer()
-
-            contacts = self.check_collisions()
-
-            contact_keys = set()
-
-            for body1, body2 in contacts:
-
-                key = (
-                    (id(body1), id(body2))
-                    if id(body1) < id(body2)
-                    else (id(body2), id(body1))
-                )
-
-                contact_keys.add(key)
-
-            self.profiler.end_timer(
-                "Discrete collision detection",
-                stage_start
-            )
-
-            ccd_contacts = []
-
-            body_count = len(self.bodies)
-
-            # Build swept AABBs
-            stage_start = self.profiler.start_timer()
-
-            swept_bounds = {
-                body: self.get_swept_aabb(body)
-                for body in self.bodies
-            }
-
-            self.profiler.end_timer(
-                "Swept AABB build",
-                stage_start
-            )
-
-            # Build CCD tree
-            stage_start = self.profiler.start_timer()
-
-            self.ccd_tree.build(
-                swept_bounds.items()
-            )
-
-            self.profiler.end_timer(
-                "CCD tree build",
-                stage_start
-            )
-
-            # CCD candidate queries and sweep tests
-            stage_start = self.profiler.start_timer()
-
-            ccd_contacts = []
-
-            for body1 in self.bodies:
-
-                bounds1 = swept_bounds[body1]
-
-                for body2 in self.ccd_tree.query(bounds1):
-
-                    if body1 is body2:
-                        continue
-
-                    if id(body1) >= id(body2):
-                        continue
-
-                    if body1.sleeping and body2.sleeping:
-                        continue
-
-                    if body1.is_static and body2.is_static:
-                        continue
-
-                    if (
-                        getattr(body1, "is_fluid", False)
-                        and getattr(body2, "is_fluid", False)
-                    ):
-                        continue
-
-                    key = (
-                        id(body1),
-                        id(body2)
-                    )
-
-                    if key in contact_keys:
-                        continue
-
-                    # Discrete collision detection already identified this pair,
-                    # so avoid resolving the same collision again through CCD.
-
-                    t = self.sweep_circle_contact(
-                        body1,
-                        body2
-                    )
-
-                    if t is not None:
-
-                        ccd_contacts.append(
-                            (t, body1, body2)
-                        )
-
-            ccd_contacts.sort(
-                key=lambda item: item[0]
-            )
-
-            self.profiler.end_timer(
-                "CCD queries and sweep tests",
-                stage_start
-            )
-
-            # Resolve CCD contacts
-            stage_start = self.profiler.start_timer()
-
-            for t, body1, body2 in ccd_contacts:
-
-                self.resolve_ccd_contact(
-                    body1,
-                    body2,
-                    t,
-                    sub_dt
-                )
-
-            self.profiler.end_timer(
-                "CCD resolution",
-                stage_start
-            )
-
-            # Collision resolution iterations
-            stage_start = self.profiler.start_timer()
-
-            for _ in range(self.collision_iterations):
+                contact_keys = set()
 
                 for body1, body2 in contacts:
-                    self.resolve_collision(body1, body2)
 
+                    key = (
+                        (id(body1), id(body2))
+                        if id(body1) < id(body2)
+                        else (id(body2), id(body1))
+                    )
+
+                    contact_keys.add(key)
+
+                self.profiler.end_timer(
+                    "Discrete collision detection",
+                    stage_start
+                )
+
+                # Build swept bounds and the CCD tree only when
+                # body-to-body collisions are enabled.
+                stage_start = self.profiler.start_timer()
+
+                swept_bounds = {
+                    body: self.get_swept_aabb(body)
+                    for body in self.bodies
+                }
+
+                self.profiler.end_timer(
+                    "Swept AABB build",
+                    stage_start
+                )
+
+                stage_start = self.profiler.start_timer()
+
+                self.ccd_tree.build(
+                    swept_bounds.items()
+                )
+
+                self.profiler.end_timer(
+                    "CCD tree build",
+                    stage_start
+                )
+
+                # Query the tree and test candidate pairs for time of impact.
+                stage_start = self.profiler.start_timer()
+
+                ccd_contacts = []
+
+                for body1 in self.bodies:
+
+                    bounds1 = swept_bounds[body1]
+
+                    for body2 in self.ccd_tree.query(bounds1):
+
+                        if body1 is body2:
+                            continue
+
+                        # Process each unordered pair exactly once.
+                        if id(body1) >= id(body2):
+                            continue
+
+                        if body1.sleeping and body2.sleeping:
+                            continue
+
+                        if body1.is_static and body2.is_static:
+                            continue
+
+                        if (
+                            getattr(body1, "is_fluid", False)
+                            and getattr(body2, "is_fluid", False)
+                        ):
+                            continue
+
+                        key = (id(body1), id(body2))
+
+                        # Discrete detection already found this pair.
+                        if key in contact_keys:
+                            continue
+
+                        t = self.sweep_circle_contact(
+                            body1,
+                            body2
+                        )
+
+                        if t is not None:
+                            ccd_contacts.append(
+                                (t, body1, body2)
+                            )
+
+                ccd_contacts.sort(
+                    key=lambda item: item[0]
+                )
+
+                self.profiler.end_timer(
+                    "CCD queries and sweep tests",
+                    stage_start
+                )
+
+                # Resolve continuous collision contacts in time-of-impact order.
+                stage_start = self.profiler.start_timer()
+
+                for t, body1, body2 in ccd_contacts:
+
+                    self.resolve_ccd_contact(
+                        body1,
+                        body2,
+                        t,
+                        sub_dt
+                    )
+
+                self.profiler.end_timer(
+                    "CCD resolution",
+                    stage_start
+                )
+
+            # Resolve body contacts iteratively when enabled. With
+            # body-to-body collisions disabled, one floor pass is enough:
+            # no body collision corrections can reintroduce penetration.
+            stage_start = self.profiler.start_timer()
+
+            resolution_iterations = (
+                self.collision_iterations
+                if self.enable_collisions
+                else 1
+            )
+
+            for _ in range(resolution_iterations):
+
+                if self.enable_collisions:
+                    for body1, body2 in contacts:
+                        self.resolve_collision(body1, body2)
+
+                # Floor collisions are independent of the body-to-body
+                # collision toggle and must remain enabled.
                 for body in self.bodies:
 
                     if body.sleeping or body.is_static:
@@ -355,7 +382,8 @@ class World:
                 stage_start
             )
 
-            # Velocity reconstruction and sleeping
+            # Reconstruct velocity after positional corrections, then
+            # clear forces and update individual sleeping state.
             stage_start = self.profiler.start_timer()
 
             for body in self.bodies:
@@ -372,10 +400,15 @@ class World:
                 stage_start
             )
 
-            # Island sleeping
+            # Constraint connectivity still supports island sleeping
+            # when body-to-body collision processing is disabled.
             stage_start = self.profiler.start_timer()
 
-            self.apply_island_sleep(contacts)
+            # With no constraints and no body contacts, every dynamic body
+            # is an isolated singleton. Individual sleeping has already
+            # handled those bodies, so building an island graph is redundant.
+            if contacts or self.constraints:
+                self.apply_island_sleep(contacts)
 
             self.profiler.end_timer(
                 "Island sleep",
@@ -384,14 +417,12 @@ class World:
 
             self.reverse_solver = not self.reverse_solver
 
-        # Complete physics update
         self.profiler.end_timer(
             "World update",
             update_start
         )
 
         self.profiler.finish_sample()
-        
 
     def draw(self, renderer):
         for spring in self.springs:
@@ -445,6 +476,9 @@ class World:
         renderer.draw_spatial_grid_debug(self.grid)
 
     def check_collisions(self):
+
+        if not self.enable_collisions:
+            return []
 
         contacts = []
         seen_pairs = set()
@@ -560,9 +594,6 @@ class World:
         else:
             collision_normal = difference / distance
 
-        contact_point = body1.position + collision_normal * body1.radius
-        self.debug_contacts.append((contact_point, collision_normal, (255, 220, 80)))
-
         overlap = radius_sum - distance
         if overlap <= 0:
             return
@@ -572,6 +603,12 @@ class World:
         total_inverse_mass = inv_mass1 + inv_mass2
         if total_inverse_mass == 0:
             return
+
+        if self.debug_draw and self.show_collision_normals:
+            contact_point = body1.position + collision_normal * body1.radius
+            self.debug_contacts.append(
+                (contact_point, collision_normal, (255, 220, 80))
+            )
 
         correction_percent = 0.2
         slop = 0.01
@@ -679,8 +716,11 @@ class World:
         normal = Vector2(0, -1)
         ra = Vector2(0, body.radius)
 
-        contact_point = Vector2(body.position.x, self.floor_y)
-        self.debug_contacts.append((contact_point, normal, (100, 220, 255)))
+        if self.debug_draw and self.show_collision_normals:
+            contact_point = Vector2(body.position.x, self.floor_y)
+            self.debug_contacts.append(
+                (contact_point, normal, (100, 220, 255))
+            )
 
         contact_velocity = body.get_contact_velocity(ra)
         velocity_along_normal = contact_velocity.dot(normal)
@@ -816,6 +856,9 @@ class World:
 
     def wake_neighbours(self, body):
 
+        if not self.enable_collisions:
+            return
+
         seen_neighbours = set()
 
         occupied_cells = (
@@ -832,6 +875,11 @@ class World:
             for neighbour in cell_bodies:
 
                 if neighbour is body:
+                    continue
+
+                # Only sleeping neighbours need waking. Calling wake()
+                # on already-awake bodies needlessly resets their timers.
+                if not neighbour.sleeping:
                     continue
 
                 neighbour_id = id(neighbour)
@@ -906,6 +954,12 @@ class World:
         islands = self.build_islands(contacts)
 
         for island in islands:
+
+            # Single-body islands are already handled by update_sleep().
+            # Island-level wake logic is only needed for connected groups.
+            if len(island) < 2:
+                continue
+
             should_sleep = True
 
             for body in island:

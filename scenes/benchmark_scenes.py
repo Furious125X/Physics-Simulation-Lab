@@ -19,6 +19,11 @@ class BodyBenchmarkScene(Scene):
         self.world.gravity = 0
         self.world.floor_y = 1000
 
+        # This scene measures body update overhead, not collisions.
+        # Keep floor handling enabled but skip body-to-body collision
+        # detection, CCD tree construction and collision resolution.
+        self.world.enable_collisions = False
+
         self.columns = 20
         self.rows = 15
         self.spacing = 30
@@ -66,6 +71,9 @@ class CollisionBenchmarkScene(Scene):
 
         self.world.gravity = 500
         self.world.floor_y = 560
+
+        # This scene specifically measures body-to-body collisions.
+        self.world.enable_collisions = True
 
         self.columns = 10
         self.rows = 8
@@ -136,6 +144,10 @@ class ConstraintBenchmarkScene(Scene):
 
         self.world.gravity = 500
         self.world.floor_y = 700
+
+        # This scene measures constraint solving, not collisions.
+        # Constraint-based body relationships remain fully active.
+        self.world.enable_collisions = False
 
         self.columns = 15
         self.rows = 5

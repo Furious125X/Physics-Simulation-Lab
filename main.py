@@ -10,6 +10,11 @@ WIDTH = 800
 HEIGHT = 600
 FIXED_DT = 1 / 120
 
+# Prevent a long pause or overloaded frame from creating an unlimited
+# physics catch-up backlog. Normal operation at 60 FPS needs only 2 steps.
+MAX_FRAME_TIME = 0.25
+MAX_PHYSICS_STEPS_PER_FRAME = 8
+
 
 pygame.init()
 
@@ -28,6 +33,7 @@ os.makedirs(
 
 
 font = pygame.font.SysFont(None, 24)
+profiler_font = pygame.font.SysFont(None, 18)
 
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Physics Simulation Lab")
@@ -54,7 +60,7 @@ show_all_scene_help = False
 show_profiler = False
 
 running = True
-accumulator = 0
+accumulator = 0.0
 
 screenshot_count = 0
 take_screenshot = False
@@ -81,7 +87,12 @@ def build_scene_menu(scene_manager):
 
 while running:
 
-    frame_time = clock.tick(60) / 1000
+    # Clamp unusually long frame times so pauses, window dragging or
+    # temporary stalls do not inject a huge amount of time into physics.
+    frame_time = min(
+        clock.tick(60) / 1000,
+        MAX_FRAME_TIME
+    )
     accumulator += frame_time
 
     for event in pygame.event.get():
@@ -196,9 +207,22 @@ while running:
 
         scene_manager.handle_event(event)
 
-    while accumulator >= FIXED_DT:
+    # Limit catch-up work per rendered frame. If the limit is reached,
+    # discard whole overdue steps but retain the fractional remainder.
+    # This prevents an overloaded simulation from entering a spiral
+    # where catch-up updates make it fall progressively further behind.
+    physics_steps = 0
+
+    while (
+        accumulator >= FIXED_DT
+        and physics_steps < MAX_PHYSICS_STEPS_PER_FRAME
+    ):
         scene_manager.update(FIXED_DT)
         accumulator -= FIXED_DT
+        physics_steps += 1
+
+    if accumulator >= FIXED_DT:
+        accumulator %= FIXED_DT
 
     keys = pygame.key.get_pressed()
 
@@ -238,11 +262,6 @@ while running:
     screen.blit(
         menu,
         (10, 10)
-    )
-
-    profiler_font = pygame.font.SysFont(
-        None,
-        18
     )
 
     fps_text = font.render(
@@ -306,7 +325,6 @@ while running:
 
             y += 24
 
-   
     if show_profiler:
 
         profiler = scene_manager.world.profiler
