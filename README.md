@@ -514,3 +514,12 @@ flowchart TD
 #### Dummy Scene
 
 ![fire](docs/assets/gifs/dummy.gif)
+
+
+## Latest Release
+
+**Physics Simulation Lab v1.0.0**
+
+The first release of the project.
+
+[View Release]https://github.com/Furious125X/Physics-Simulation-Lab/releases#release-v1.0.0
